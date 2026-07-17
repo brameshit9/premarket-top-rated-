@@ -1,76 +1,151 @@
 """
-NSE Pre-Open Market — Golden Combination Scanner
-==================================================
-Upload the CSV you download from the NSE pre-open market page
-(usually named `MW-Pre-Open-Market-*.csv`) and this app ranks stocks
-by a combined "Score" of %CHNG + Final Quantity + Value,
-plus adds the same visual/analytical layer as the live-API tracker:
-bar chart, market-breadth donut, near-circuit flags, and a
-conviction-weighted watchlist.
+Nifty50 Premarket (NSE Pre-Open) Tracker — Streamlit app
+==========================================================
+Deployed on Streamlit Community Cloud (or run locally with `streamlit run app.py`).
+
+NSE pre-open session is live 9:00–9:15 AM IST. Outside that window this will
+show a STALE (previous session's) snapshot — the app warns you when that's the case.
+
+NOTE: NSE blocks many datacenter IPs (this includes Streamlit Cloud's servers,
+same as Colab). If you get repeated 401/403 errors, see the README for
+workarounds (run locally, or route through a proxy).
 """
+
+import time
+from datetime import datetime
 
 import numpy as np
 import pandas as pd
-import plotly.graph_objects as go
+import pytz
+import requests
 import streamlit as st
+import plotly.graph_objects as go
 
-st.set_page_config(page_title="NSE Pre-Open Golden Scanner", layout="wide")
-st.title("🌟 NSE Pre-Open Market Golden Combination Scanner")
-st.markdown("**Find Best Stocks: High %CHNG + High Quantity + High Value**")
+# -------------------------------------------------------------------
+# Page config
+# -------------------------------------------------------------------
+st.set_page_config(page_title="Nifty50 Premarket Tracker", layout="wide")
+
+KEY_OPTIONS = ["NIFTY", "BANKNIFTY", "NIFTYNEXT50", "FNO", "ALL", "SME", "OTHERS"]
 
 
 # -------------------------------------------------------------------
-# Data prep
+# NSE session / fetch helpers
 # -------------------------------------------------------------------
-def clean_columns(df: pd.DataFrame) -> pd.DataFrame:
-    df = df.copy()
-    df.columns = [col.strip().replace("\n", " ").replace("  ", " ") for col in df.columns]
-    return df
+def get_nse_session() -> requests.Session:
+    session = requests.Session()
+    session.headers.update(
+        {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/124.0 Safari/537.36",
+            "Accept-Language": "en-US,en;q=0.9",
+            "Accept": "application/json, text/plain, */*",
+            "Referer": "https://www.nseindia.com/market-data/pre-open-market-cotation",
+        }
+    )
+    session.get("https://www.nseindia.com", timeout=10)
+    time.sleep(1)
+    return session
 
 
-def coerce_numeric(df: pd.DataFrame, cols) -> pd.DataFrame:
-    df = df.copy()
-    for col in cols:
-        if col in df.columns:
-            df[col] = df[col].astype(str).str.replace(",", "").str.strip()
-            df[col] = pd.to_numeric(df[col], errors="coerce")
-    return df
+def fetch_preopen_data(session: requests.Session, key: str = "NIFTY", retries: int = 3):
+    url = f"https://www.nseindia.com/api/market-data-pre-open?key={key}"
+    last_exc = None
+    for _ in range(retries):
+        try:
+            resp = session.get(url, timeout=10)
+            if resp.status_code == 200:
+                return resp.json()
+        except requests.RequestException as exc:
+            last_exc = exc
+        time.sleep(2)
+        session = get_nse_session()
+    if last_exc:
+        raise last_exc
+    resp.raise_for_status()
 
 
-def add_signals(df: pd.DataFrame) -> pd.DataFrame:
-    """Same spirit as the live-tracker's add_trade_signals(), adapted to
-    the fields actually present in the NSE pre-open CSV export."""
-    df = df.copy()
-
-    # Golden score: lower rank sum = better (rank 1 = best in each metric)
-    df["Rank_%CHNG"] = df["%CHNG"].rank(ascending=False)
-    df["Rank_Qty"] = df["FINAL QUANTITY"].rank(ascending=False)
-    df["Rank_Value"] = df["VALUE (₹ Crores)"].rank(ascending=False)
-    df["Score"] = df["Rank_%CHNG"] + df["Rank_Qty"] + df["Rank_Value"]
-
-    # 52-week distance, if columns exist
-    if "52W H" in df.columns:
-        df["DistFrom52WHighPct"] = np.where(
-            df["52W H"] > 0, (df["IEP"] - df["52W H"]) / df["52W H"] * 100, np.nan
+def parse_preopen(data: dict) -> pd.DataFrame:
+    rows = []
+    for item in data.get("data", []):
+        meta = item.get("metadata", {})
+        pre = item.get("detail", {}).get("preOpenMarket", {})
+        rows.append(
+            {
+                "Symbol": meta.get("symbol"),
+                "PrevClose": meta.get("previousClose"),
+                "IEP": pre.get("IEP", meta.get("iep")),
+                "Change": meta.get("change"),
+                "PctChange": meta.get("pChange"),
+                "YearHigh": meta.get("yearHigh"),
+                "YearLow": meta.get("yearLow"),
+                "FinalQuantity": pre.get("finalQuantity"),
+                "TotalTradedVolume": pre.get("totalTradedVolume"),
+                "TotalTurnover": meta.get("totalTurnover"),
+                "MarketCap": meta.get("marketCap"),
+                "TotalBuyQuantity": pre.get("totalBuyQuantity"),
+                "TotalSellQuantity": pre.get("totalSellQuantity"),
+            }
         )
-    if "52W L" in df.columns:
-        df["DistFrom52WLowPct"] = np.where(
-            df["52W L"] > 0, (df["IEP"] - df["52W L"]) / df["52W L"] * 100, np.nan
-        )
+    return pd.DataFrame(rows)
 
-    # Near-circuit flag (NSE circuit bands are typically 5/10/20%; 9% is a
-    # conservative early-warning threshold, same as the live tracker)
-    df["NearCircuitFlag"] = df["%CHNG"].abs() >= 9
 
-    # Conviction-weighted watch score: bigger move + bigger value = higher conviction
-    value_norm = (df["VALUE (₹ Crores)"] / df["VALUE (₹ Crores)"].max()).fillna(0)
-    df["WatchScore"] = df["%CHNG"].abs() * (1 + value_norm)
+def add_trade_signals(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    buy = df["TotalBuyQuantity"].fillna(0)
+    sell = df["TotalSellQuantity"].fillna(0)
+    total_qty = buy + sell
+
+    df["OrderImbalance"] = np.where(total_qty > 0, (buy - sell) / total_qty, np.nan)
+    df["BuySellRatio"] = np.where(sell > 0, buy / sell, np.nan)
+    df["DistFrom52WHighPct"] = np.where(
+        df["YearHigh"] > 0, (df["IEP"] - df["YearHigh"]) / df["YearHigh"] * 100, np.nan
+    )
+    df["DistFrom52WLowPct"] = np.where(
+        df["YearLow"] > 0, (df["IEP"] - df["YearLow"]) / df["YearLow"] * 100, np.nan
+    )
+    df["NearCircuitFlag"] = df["PctChange"].abs() >= 9
+    df["WatchScore"] = df["PctChange"].abs() * (1 + df["OrderImbalance"].abs().fillna(0))
+
+    # --- Golden Score: Rank(%CHNG) + Rank(Final Quantity) + Rank(Value ₹ Cr) ---
+    # "Value (₹ Crores)" on the NSE site maps to the API's totalTurnover field.
+    df["Rank_PctChange"] = df["PctChange"].rank(ascending=False)
+    df["Rank_FinalQuantity"] = df["FinalQuantity"].rank(ascending=False)
+    df["Rank_Value"] = df["TotalTurnover"].rank(ascending=False)
+    df["Score"] = df["Rank_PctChange"] + df["Rank_FinalQuantity"] + df["Rank_Value"]
 
     return df
 
 
+def is_preopen_session_live():
+    ist = pytz.timezone("Asia/Kolkata")
+    now = datetime.now(ist)
+    if now.weekday() >= 5:
+        return False, "Weekend — market closed, data is stale.", now
+    start = now.replace(hour=9, minute=0, second=0, microsecond=0)
+    end = now.replace(hour=9, minute=15, second=0, microsecond=0)
+    if start <= now <= end:
+        return True, "Live pre-open window.", now
+    return (
+        False,
+        "Outside 9:00–9:15 AM IST window — this is a STALE/previous-session snapshot, not live premarket.",
+        now,
+    )
+
+
+@st.cache_data(ttl=25, show_spinner=False)
+def load_data(key: str) -> pd.DataFrame:
+    session = get_nse_session()
+    raw = fetch_preopen_data(session, key=key)
+    df = parse_preopen(raw)
+    df = df.dropna(subset=["PctChange"]).sort_values("PctChange", ascending=False)
+    df = add_trade_signals(df)
+    return df
+
+
 # -------------------------------------------------------------------
-# Ranked summary table (Rank / Combined Score / Comment)
+# Golden Score summary table (Rank / Symbol / %CHNG / Final Quantity / Value / Combined Score / Comment)
 # -------------------------------------------------------------------
 def combined_score_label(rank: int, n: int) -> str:
     """Turn a relative rank position into a qualitative tag."""
@@ -87,29 +162,31 @@ def combined_score_label(rank: int, n: int) -> str:
         return "Average"
 
 
-def build_ranked_summary_table(df: pd.DataFrame, n: int = 10) -> pd.DataFrame:
-    """Builds the Rank/Symbol/%CHNG/Final Quantity/Value/Combined Score/Comment
-    table — already sorted by Score, so just take the top n."""
-    top = df.sort_values("Score").head(n).reset_index(drop=True).copy()
+def build_golden_score_table(df: pd.DataFrame, n: int = 10) -> pd.DataFrame:
+    """Ranks by Score (already computed on the full dataset in
+    add_trade_signals), then takes the top n and attaches a qualitative
+    Combined Score tag + a short human-readable Comment."""
+    valid = df.dropna(subset=["PctChange", "FinalQuantity", "TotalTurnover"])
+    top = valid.sort_values("Score").head(n).reset_index(drop=True).copy()
     top["Rank"] = top.index + 1
 
-    max_qty = top["FINAL QUANTITY"].max()
-    max_value = top["VALUE (₹ Crores)"].max()
-    qty_p75 = top["FINAL QUANTITY"].quantile(0.75)
-    chng_p75 = top["%CHNG"].quantile(0.75)
+    max_qty = top["FinalQuantity"].max()
+    max_value = top["TotalTurnover"].max()
+    qty_p75 = top["FinalQuantity"].quantile(0.75)
+    chng_p75 = top["PctChange"].quantile(0.75)
 
     def comment(row) -> str:
         if row["Rank"] == 1:
             return "Best Overall"
-        if row["FINAL QUANTITY"] == max_qty:
+        if row["FinalQuantity"] == max_qty:
             return "Highest Quantity"
-        if row["%CHNG"] < 0 and row["FINAL QUANTITY"] >= qty_p75:
+        if row["PctChange"] < 0 and row["FinalQuantity"] >= qty_p75:
             return "High Volume but Negative"
-        if row["VALUE (₹ Crores)"] == max_value:
+        if row["TotalTurnover"] == max_value:
             return "High Value"
-        if row["%CHNG"] >= chng_p75 and row["FINAL QUANTITY"] >= qty_p75:
+        if row["PctChange"] >= chng_p75 and row["FinalQuantity"] >= qty_p75:
             return "Large Cap + Volume"
-        if row["%CHNG"] >= chng_p75:
+        if row["PctChange"] >= chng_p75:
             return "Strong Momentum" if row["Rank"] <= n / 2 else "Big Price Move"
         return "-"
 
@@ -117,34 +194,40 @@ def build_ranked_summary_table(df: pd.DataFrame, n: int = 10) -> pd.DataFrame:
     top["Comment"] = top.apply(comment, axis=1)
 
     return top[
-        ["Rank", "SYMBOL", "%CHNG", "FINAL QUANTITY", "VALUE (₹ Crores)", "Combined Score", "Comment"]
-    ].rename(columns={"SYMBOL": "Symbol", "FINAL QUANTITY": "Final Quantity"})
-
-
-# -------------------------------------------------------------------
-# Charts (mirrors the live-tracker's chart builders)
-# -------------------------------------------------------------------
-def make_bar_chart(df: pd.DataFrame, n: int = 30) -> go.Figure:
-    plot_df = (
-        df.dropna(subset=["%CHNG"])
-        .sort_values("%CHNG", ascending=False)
-        .head(n)
-        .sort_values("%CHNG", ascending=True)
+        ["Rank", "Symbol", "PctChange", "FinalQuantity", "TotalTurnover", "Combined Score", "Comment"]
+    ].rename(
+        columns={
+            "PctChange": "%CHNG",
+            "FinalQuantity": "Final Quantity",
+            "TotalTurnover": "Value (₹ Crores)",
+        }
     )
-    colors = ["#2ecc71" if v >= 0 else "#e74c3c" for v in plot_df["%CHNG"]]
+
+
+# -------------------------------------------------------------------
+# Chart builders (Plotly, renders natively in Streamlit)
+# -------------------------------------------------------------------
+def make_bar_chart(df: pd.DataFrame) -> go.Figure:
+    plot_df = df.dropna(subset=["PctChange"]).sort_values("PctChange", ascending=True)
+    colors = ["#2ecc71" if v >= 0 else "#e74c3c" for v in plot_df["PctChange"]]
+    labels = [
+        f"{row.PctChange:+.2f}%  (₹{row.Change:+.2f})" if pd.notna(row.Change) else f"{row.PctChange:+.2f}%"
+        for row in plot_df.itertuples()
+    ]
+
     fig = go.Figure(
         go.Bar(
-            x=plot_df["%CHNG"],
-            y=plot_df["SYMBOL"],
+            x=plot_df["PctChange"],
+            y=plot_df["Symbol"],
             orientation="h",
             marker_color=colors,
-            text=[f"{v:+.2f}%" for v in plot_df["%CHNG"]],
+            text=labels,
             textposition="outside",
             hovertemplate="%{y}: %{x:.2f}%<extra></extra>",
         )
     )
     fig.update_layout(
-        title=f"Premarket Movement — Top {n} by Score",
+        title="Premarket Movement — All Stocks",
         xaxis_title="% Change (Premarket vs Prev Close)",
         height=max(500, 22 * len(plot_df)),
         margin=dict(l=10, r=80, t=50, b=40),
@@ -155,15 +238,11 @@ def make_bar_chart(df: pd.DataFrame, n: int = 30) -> go.Figure:
 
 
 def make_donut_chart(df: pd.DataFrame) -> go.Figure:
-    up = int((df["%CHNG"] > 0).sum())
-    down = int((df["%CHNG"] < 0).sum())
-    flat = int((df["%CHNG"] == 0).sum())
+    up = int((df["PctChange"] > 0).sum())
+    down = int((df["PctChange"] < 0).sum())
+    flat = int((df["PctChange"] == 0).sum())
     values, labels, colors = [], [], []
-    for v, l, c in zip(
-        [up, down, flat],
-        [f"Up ({up})", f"Down ({down})", f"Flat ({flat})"],
-        ["#2ecc71", "#e74c3c", "#95a5a6"],
-    ):
+    for v, l, c in zip([up, down, flat], [f"Up ({up})", f"Down ({down})", f"Flat ({flat})"], ["#2ecc71", "#e74c3c", "#95a5a6"]):
         if v > 0:
             values.append(v)
             labels.append(l)
@@ -176,114 +255,106 @@ def make_donut_chart(df: pd.DataFrame) -> go.Figure:
 # -------------------------------------------------------------------
 # UI
 # -------------------------------------------------------------------
-uploaded_file = st.file_uploader(
-    "Upload your Pre-Open CSV file (MW-Pre-Open-Market-*.csv)", type=["csv"]
+st.title("📈 Nifty50 Premarket (NSE Pre-Open) Tracker")
+
+with st.sidebar:
+    st.header("Settings")
+    key = st.selectbox("Index / segment", KEY_OPTIONS, index=0)
+    top_n = st.slider("Top N gainers/losers to show", 5, 50, 30)
+    watch_n = st.slider("Watchlist size", 5, 30, 15)
+    golden_n = st.slider("Golden Score rows to show", 5, 30, 10)
+    auto_refresh = st.checkbox("Auto-refresh every 30s (during 9:00–9:15 AM IST)")
+    manual_refresh = st.button("🔄 Refresh now")
+
+if manual_refresh:
+    st.cache_data.clear()
+
+live, note, now = is_preopen_session_live()
+st.caption(f"Snapshot time: {now.strftime('%Y-%m-%d %H:%M:%S IST')}")
+if not live:
+    st.warning(f"⚠️ {note}")
+
+try:
+    with st.spinner("Fetching data from NSE..."):
+        df = load_data(key)
+except Exception as e:
+    st.error(
+        "Could not fetch data from NSE. This usually means NSE's bot-check blocked "
+        "this server's IP (common on cloud-hosted deployments). Try 'Refresh now', "
+        "or run the app locally — see the README for details.\n\n"
+        f"Error: {e}"
+    )
+    st.stop()
+
+if df.empty:
+    st.info("No premarket data returned. Try again closer to 9:00–9:15 AM IST on a trading day.")
+    st.stop()
+
+# --- Summary metrics ---
+up = int((df["PctChange"] > 0).sum())
+down = int((df["PctChange"] < 0).sum())
+flat = int((df["PctChange"] == 0).sum())
+total = len(df)
+
+c1, c2, c3, c4 = st.columns(4)
+c1.metric("Total stocks", total)
+c2.metric("Up", up, f"{up/total*100:.1f}%")
+c3.metric("Down", down, f"{down/total*100:.1f}%")
+c4.metric("Flat", flat)
+
+# --- Golden Score summary table ---
+st.subheader("🏅 Golden Score — Ranked Summary")
+st.code(
+    "Score = Rank(%CHNG) + Rank(Final Quantity) + Rank(Value ₹ Cr)\n(Lower total score = Better)",
+    language=None,
+)
+golden_table = build_golden_score_table(df, n=golden_n)
+st.dataframe(golden_table.round(2), use_container_width=True, hide_index=True)
+
+# --- Charts ---
+col1, col2 = st.columns([3, 1])
+with col1:
+    st.plotly_chart(make_bar_chart(df), use_container_width=True)
+with col2:
+    st.plotly_chart(make_donut_chart(df), use_container_width=True)
+
+# --- Watchlist ---
+st.subheader(f"🎯 Must-check Watchlist (Top {watch_n} by move + order-imbalance conviction)")
+watch_cols = [
+    "Symbol", "IEP", "PctChange", "OrderImbalance", "BuySellRatio",
+    "DistFrom52WHighPct", "DistFrom52WLowPct", "NearCircuitFlag", "WatchScore",
+]
+watch_cols = [c for c in watch_cols if c in df.columns]
+watchlist_df = df.dropna(subset=["WatchScore"]).sort_values("WatchScore", ascending=False).head(watch_n)
+st.dataframe(watchlist_df[watch_cols].round(2), use_container_width=True, hide_index=True)
+
+circuit_hits = df[df["NearCircuitFlag"] == True]  # noqa: E712
+if len(circuit_hits) > 0:
+    st.warning(f"{len(circuit_hits)} stock(s) showing premarket move ≥9% — verify circuit limit before trading.")
+    st.dataframe(circuit_hits[["Symbol", "PctChange"]].round(2), use_container_width=True, hide_index=True)
+
+# --- Gainers / Losers ---
+gcol, lcol = st.columns(2)
+with gcol:
+    st.subheader(f"🟢 Top Gainers ({min(top_n, up)} of {up})")
+    gainers = df[df["PctChange"] > 0].sort_values("PctChange", ascending=False).head(top_n)
+    st.dataframe(gainers[["Symbol", "PrevClose", "IEP", "PctChange"]].round(2), use_container_width=True, hide_index=True)
+with lcol:
+    st.subheader(f"🔴 Top Losers ({min(top_n, down)} of {down})")
+    losers = df[df["PctChange"] < 0].sort_values("PctChange", ascending=True).head(top_n)
+    st.dataframe(losers[["Symbol", "PrevClose", "IEP", "PctChange"]].round(2), use_container_width=True, hide_index=True)
+
+# --- Full data table ---
+with st.expander("📋 Full premarket data — every stock, every field"):
+    st.dataframe(df.sort_values("PctChange", ascending=False), use_container_width=True, hide_index=True)
+
+st.caption(
+    "Data source: NSE India pre-open API. This is descriptive market data, not investment advice. "
+    "Always verify live price/quantity before placing an order."
 )
 
-if uploaded_file is not None:
-    raw_df = pd.read_csv(uploaded_file)
-    df = clean_columns(raw_df)
-
-    numeric_cols = [
-        "%CHNG", "FINAL QUANTITY", "VALUE (₹ Crores)", "CHNG",
-        "IEP", "PREV. CLOSE", "52W H", "52W L", "FFM CAP (₹ Crores)",
-    ]
-    df = coerce_numeric(df, numeric_cols)
-    df = df.dropna(subset=["%CHNG", "FINAL QUANTITY", "VALUE (₹ Crores)"])
-    df = add_signals(df)
-    df = df.sort_values(by="Score")
-
-    # --- Summary metrics ---
-    total = len(df)
-    up = int((df["%CHNG"] > 0).sum())
-    down = int((df["%CHNG"] < 0).sum())
-    flat = int((df["%CHNG"] == 0).sum())
-
-    m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Total stocks", total)
-    m2.metric("Up", up, f"{up/total*100:.1f}%" if total else "0%")
-    m3.metric("Down", down, f"{down/total*100:.1f}%" if total else "0%")
-    m4.metric("Flat", flat)
-
-    # --- Ranked summary table (Rank / Combined Score / Comment) ---
-    st.subheader("🏅 Ranked Summary")
-    st.code(
-        "Score = Rank(%CHNG) + Rank(Final Quantity) + Rank(Value ₹ Cr)\n(Lower total score = Better)",
-        language=None,
-    )
-    summary_n = st.slider("Rows to show", 5, 30, 10, key="summary_rows")
-    summary_table = build_ranked_summary_table(df, n=summary_n)
-    st.dataframe(
-        summary_table.round(2),
-        use_container_width=True,
-        hide_index=True,
-    )
-
-    # --- Charts ---
-    chart_col1, chart_col2 = st.columns([3, 1])
-    with chart_col1:
-        st.plotly_chart(make_bar_chart(df), use_container_width=True)
-    with chart_col2:
-        st.plotly_chart(make_donut_chart(df), use_container_width=True)
-
-    # --- Filters ---
-    st.subheader("🔍 Filters")
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        min_pchg = st.slider("%CHNG Minimum", -1.0, 5.0, 0.5, 0.1)
-    with col2:
-        min_qty = st.slider("Min Final Quantity", 1000, 400000, 30000, 1000)
-    with col3:
-        min_value = st.slider("Min Value (₹ Cr)", 0.0, 50.0, 2.0, 0.5)
-
-    filtered = df[
-        (df["%CHNG"] >= min_pchg)
-        & (df["FINAL QUANTITY"] >= min_qty)
-        & (df["VALUE (₹ Crores)"] >= min_value)
-    ]
-
-    display_cols = [
-        c for c in [
-            "SYMBOL", "%CHNG", "CHNG", "FINAL QUANTITY", "VALUE (₹ Crores)",
-            "FFM CAP (₹ Crores)", "DistFrom52WHighPct", "DistFrom52WLowPct",
-            "Score",
-        ]
-        if c in filtered.columns
-    ]
-
-    st.subheader(f"🏆 Top Stocks (by Score) - {len(filtered)} matches")
-    st.dataframe(filtered.head(20)[display_cols].round(2), use_container_width=True, hide_index=True)
-
-    # --- Watchlist (conviction-weighted, mirrors the live tracker) ---
-    st.subheader("🎯 Must-check Watchlist (by conviction-weighted WatchScore)")
-    watch_cols = [c for c in display_cols + ["WatchScore", "NearCircuitFlag"] if c in df.columns]
-    watchlist_df = df.dropna(subset=["WatchScore"]).sort_values("WatchScore", ascending=False).head(15)
-    st.dataframe(watchlist_df[watch_cols].round(2), use_container_width=True, hide_index=True)
-
-    # --- Near-circuit warning ---
-    circuit_hits = df[df["NearCircuitFlag"] == True]  # noqa: E712
-    if len(circuit_hits) > 0:
-        st.warning(f"{len(circuit_hits)} stock(s) showing premarket move ≥9% — verify circuit limit before trading.")
-        st.dataframe(circuit_hits[["SYMBOL", "%CHNG"]].round(2), use_container_width=True, hide_index=True)
-
-    # --- Top 5 Recommendation ---
-    st.subheader("🔥 Top 5 Recommended Buys")
-    st.dataframe(filtered.head(5)[display_cols].round(2), use_container_width=True, hide_index=True)
-
-    # --- Download button ---
-    csv = filtered.to_csv(index=False)
-    st.download_button("Download Full Ranked Data", csv, "Golden_Combination_Results.csv", "text/csv")
-
-else:
-    st.info("👆 Please upload your Pre-Open Market CSV file")
-    st.markdown(
-        """
-        **How to get the file:**
-        1. Go to the [NSE Pre-Open Market page](https://www.nseindia.com/market-data/pre-open-market-cotation)
-        2. Select your segment (Nifty 50, Nifty Next 50, F&O, etc.)
-        3. Click **Download (.csv)** during the 9:00–9:15 AM IST pre-open window
-        4. Upload the downloaded `MW-Pre-Open-Market-*.csv` file here
-        """
-    )
-
-st.caption("Made for quick Pre-Open analysis | Golden Combination Scanner — descriptive data, not investment advice.")
+# --- Auto-refresh loop (simple, Streamlit-friendly) ---
+if auto_refresh:
+    time.sleep(30)
+    st.cache_data.clear()
+    st.rerun()
